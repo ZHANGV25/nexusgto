@@ -50,6 +50,8 @@ ALLOWED: Tuple[Tuple[float, str], ...] = (
     (24.04, "Ubuntu version"),
     (3.9, "lowest supported Python version"),
     (3.12, "tested Python version"),
+    (100.6, "outside result: GTO Wizard's heads-up leaderboard, bb/100 lost (nexusgto.com/writeup)"),
+    (21210, "outside result: hands in that leaderboard run (nexusgto.com/writeup)"),
 )
 
 # Row keys whose values are not published numbers.

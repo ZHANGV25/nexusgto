@@ -54,10 +54,12 @@ All figures are bb/100, and ± is one standard error. In the last column lower i
 - **Search with two or three players only.** Before the flop, and after it with four or more
   players left, NexusGTO plays the blueprint.
 - **Tested against its own blueprint.** The opponents were copies of the blueprint and two
-  scripted deviations from it, one tight and one loose. It has not played people or other
-  programs. The best responder looks one step ahead and bets only NexusGTO's own sizes, so a
-  stronger exploiter could win more. Every test used the six-player game with 100-big-blind
-  stacks and no rake.
+  scripted deviations from it, one tight and one loose. The only outside result is a loss: an
+  earlier version, without either search, scored −100.6 bb/100 over 21,210 heads-up hands
+  against GTO Wizard's AI ([the write-up](https://nexusgto.com/writeup#limits) has more). It has
+  not played people. The best responder looks one step ahead and bets only NexusGTO's own sizes,
+  so a stronger exploiter could win more. Every offline test used the six-player game with
+  100-big-blind stacks and no rake.
 - **The published search runs can't be replayed bit for bit.** They used 8 threads and a 3-second
   deadline, so the iterations a solve reaches depend on timing. The golden tests pin the search
   with one thread and a fixed iteration count instead.
