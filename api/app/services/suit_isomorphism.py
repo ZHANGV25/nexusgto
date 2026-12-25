@@ -33,10 +33,13 @@ Card ints are ``rank * 4 + suit`` with the suit order c, d, h, s
 """
 from __future__ import annotations
 
+import functools
 import itertools
-from typing import Dict, FrozenSet, Iterable, List, Sequence, Tuple
+from typing import Dict, FrozenSet, List, Sequence, Tuple
 
 Combo = Tuple[int, int]
+
+DEAD = 52  # above every card, so it sorts last
 
 # Board cards of a suit needed for a flush to remain reachable by the river,
 # by board length. Shorter boards (never used for a postflop grid) fall back
@@ -59,20 +62,21 @@ def pooled_suits(board: Sequence[int]) -> Tuple[int, ...]:
     return tuple(suit for suit in range(4) if suit not in relevant)
 
 
-def _pooled_permutations(
-    pooled: Tuple[int, ...],
-) -> Iterable[Dict[int, int]]:
-    for image in itertools.permutations(pooled):
-        yield dict(zip(pooled, image))
+@functools.lru_cache(maxsize=256)
+def _board_images(board: Tuple[int, ...]) -> Tuple[Tuple[int, ...], ...]:
+    """For each permutation of the pooled suits, the image of every card.
 
-
-def _apply(combo: Combo, suit_map: Dict[int, int]) -> Combo:
-    imaged = tuple(
-        ((card >> 2) << 2) | suit_map.get(card & 3, card & 3)
-        for card in combo
-    )
-    a, b = sorted(imaged)
-    return (int(a), int(b))
+    ``images[i][card]`` is the relabelled card, or ``DEAD`` when the image is a
+    board card.
+    """
+    blocked = frozenset(board)
+    pooled = pooled_suits(board)
+    images = []
+    for permutation in itertools.permutations(pooled):
+        suit_map = dict(zip(pooled, permutation))
+        cards = (((card >> 2) << 2) | suit_map.get(card & 3, card & 3) for card in range(52))
+        images.append(tuple(DEAD if card in blocked else card for card in cards))
+    return tuple(images)
 
 
 def canonical_combo(c0: int, c1: int, board: Sequence[int]) -> Combo:
@@ -82,18 +86,17 @@ def canonical_combo(c0: int, c1: int, board: Sequence[int]) -> Combo:
     of the pooled suits; flush-relevant suits are never touched. Idempotent,
     and equal for exactly the combos that are ISO-equivalent.
     """
-    blocked = frozenset(int(card) for card in board)
+    cards = tuple(int(card) for card in board)
     combo: Combo = (int(c0), int(c1)) if c0 < c1 else (int(c1), int(c0))
-    if combo[0] in blocked or combo[1] in blocked:
+    if combo[0] in cards or combo[1] in cards:
         raise ValueError(f"combo {combo} collides with the board")
-    pooled = pooled_suits(board)
     best = combo
-    for suit_map in _pooled_permutations(pooled):
-        candidate = _apply(combo, suit_map)
-        if candidate[0] in blocked or candidate[1] in blocked:
-            continue
-        if candidate < best:
-            best = candidate
+    for image in _board_images(cards):
+        a, b = image[combo[0]], image[combo[1]]
+        if a > b:
+            a, b = b, a
+        if b != DEAD and (a, b) < best:
+            best = (a, b)
     return best
 
 
