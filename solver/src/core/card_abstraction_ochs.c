@@ -44,29 +44,13 @@ static void ochs_build_class_reps(int class_reps[169][2]) {
     }
 }
 
-/* Map a 2-card hand to its class index (0-168). */
-static int ochs_hand_to_class(int c0, int c1) {
-    int r0 = CARD_RANK(c0), r1 = CARD_RANK(c1);
-    int suited = (CARD_SUIT(c0) == CARD_SUIT(c1)) ? 1 : 0;
-    if (r0 < r1) { int tmp = r0; r0 = r1; r1 = tmp; }
-    /* Walk the same enumeration order as ca_preflop_classes. */
-    int idx = 0;
-    for (int a = 12; a >= 0; a--) {
-        for (int b = a; b >= 0; b--) {
-            if (a == b) {
-                if (r0 == a && r1 == b) return idx;
-                idx++;
-            } else {
-                /* suited */
-                if (r0 == a && r1 == b && suited) return idx;
-                idx++;
-                /* offsuit */
-                if (r0 == a && r1 == b && !suited) return idx;
-                idx++;
-            }
-        }
-    }
-    return -1;
+/* Class index (0-168) of ranks hi >= lo, in ca_preflop_classes order: ranks
+ * from the ace down, each row a pair and then (suited, offsuit) for every lower
+ * rank. The 12 - hi rows above hold 169 - (hi + 1)^2 classes. */
+static int ochs_rank_class(int hi, int lo, int suited) {
+    int row = 169 - (hi + 1) * (hi + 1);
+    if (hi == lo) return row;
+    return row + 2 * (hi - lo) - (suited ? 1 : 0);
 }
 
 /* 1-D k-means on scalars (used to cluster the 169 preflop EHS values).
@@ -200,6 +184,98 @@ int ca_load_ochs_clusters(const char *path, int cluster_map[169]) {
     return ok ? k : -1;
 }
 
+/* Opponent hands on one river board, grouped by what decides their strength.
+ *
+ * A hand that completes no flush is as strong as its two ranks, so all of its
+ * suits share one evaluation (91 rank pairs). Hands that complete a flush are
+ * listed one by one. At most one suit can make a flush on a 5-card board. */
+typedef struct {
+    uint32_t strength;
+    int cluster_suited, cluster_offsuit;
+    uint8_t hi, lo;
+} OchsRankPair;
+
+typedef struct {
+    uint32_t strength;
+    int cluster;
+    uint8_t c0, c1;
+} OchsFlushHand;
+
+typedef struct {
+    uint8_t live[13];            /* suits of each rank not on the board */
+    uint8_t suited_mask;         /* suits whose suited hands are not flushes */
+    uint8_t offsuit_mask;        /* suits an offsuit non-flush hand may use */
+    int n_pairs, n_flush;
+    OchsRankPair pairs[91];
+    OchsFlushHand flush[1081];
+} OchsRiverBoard;
+
+static const uint8_t ochs_popcount4[16] = {
+    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4
+};
+
+static void ochs_river_board(const int *board, const int *cluster_of_169,
+                             OchsRiverBoard *b) {
+    uint64_t board_key = 0, rank_key = 0;
+    int on_board[13] = {0}, suit_count[4] = {0};
+    for (int r = 0; r < 13; r++) b->live[r] = 0xF;
+    for (int i = 0; i < 5; i++) {
+        int r = CARD_RANK(board[i]), suit = CARD_SUIT(board[i]);
+        board_key += poker_card_key(board[i]);
+        /* rank_key: copies of a rank go to lanes 0, 1, ... with no suit
+         * counts, so eval7_key sees the ranks and never a flush. */
+        rank_key += (uint64_t)1 << (16 * on_board[r] + r);
+        on_board[r]++;
+        suit_count[suit]++;
+        b->live[r] &= (uint8_t)~(1u << suit);
+    }
+    int flush_suit = 0;
+    for (int s = 1; s < 4; s++)
+        if (suit_count[s] > suit_count[flush_suit]) flush_suit = s;
+    int need = 5 - suit_count[flush_suit];   /* hole cards that make a flush */
+    uint8_t others = (uint8_t)(0xF & ~(1u << flush_suit));
+    b->suited_mask = need <= 0 ? 0 : (need <= 2 ? others : 0xF);
+    b->offsuit_mask = need <= 0 ? 0 : (need == 1 ? others : 0xF);
+
+    b->n_pairs = 0;
+    for (int hi = 12; hi >= 0 && need > 0; hi--) {
+        for (int lo = hi; lo >= 0; lo--) {
+            if (on_board[hi] + 1 + (hi == lo) > 4 || on_board[lo] + 1 > 4) continue;
+            uint64_t key = rank_key
+                + ((uint64_t)1 << (16 * on_board[hi] + hi))
+                + ((uint64_t)1 << (16 * (on_board[lo] + (hi == lo)) + lo));
+            OchsRankPair *q = &b->pairs[b->n_pairs++];
+            q->strength = eval7_key(key);
+            q->cluster_suited = cluster_of_169[ochs_rank_class(hi, lo, 1)];
+            q->cluster_offsuit = cluster_of_169[ochs_rank_class(hi, lo, 0)];
+            q->hi = (uint8_t)hi;
+            q->lo = (uint8_t)lo;
+        }
+    }
+
+    b->n_flush = 0;
+    if (need > 2) return;
+    int cards[47], n = 0;
+    for (int c = 0; c < 52; c++) {
+        if (!(b->live[CARD_RANK(c)] & (1u << CARD_SUIT(c)))) continue;
+        if (need == 2 && CARD_SUIT(c) != flush_suit) continue;
+        cards[n++] = c;
+    }
+    for (int i = 0; i < n; i++) {
+        for (int j = i + 1; j < n; j++) {
+            int c0 = cards[i], c1 = cards[j];
+            int s0 = CARD_SUIT(c0), s1 = CARD_SUIT(c1);
+            if ((s0 == flush_suit) + (s1 == flush_suit) < need) continue;
+            OchsFlushHand *f = &b->flush[b->n_flush++];
+            f->strength = eval7_key(board_key + poker_card_key(c0) + poker_card_key(c1));
+            f->cluster = cluster_of_169[
+                ochs_rank_class(CARD_RANK(c1), CARD_RANK(c0), s0 == s1)];
+            f->c0 = (uint8_t)c0;
+            f->c1 = (uint8_t)c1;
+        }
+    }
+}
+
 int ca_river_ochs_features(
     const int *board, int num_board,
     const int hands[][2], int num_hands,
@@ -210,77 +286,64 @@ int ca_river_ochs_features(
     if (num_board != 5 || num_hands <= 0 || num_clusters <= 0) return -1;
     if (!board || !hands || !ochs_cluster_of_169 || !features) return -1;
 
-    int board_blocked[52] = {0};
-    for (int i = 0; i < 5; i++) board_blocked[board[i]] = 1;
+    OchsRiverBoard b;
+    ochs_river_board(board, ochs_cluster_of_169, &b);
 
-    /* Precompute evaluated board strength vs each of the 1326 opponent combos
-     * (skipping those that conflict with the board) once per board. For each
-     * hero hand only the hero's two cards need excluding from the
-     * 1326-sized opponent enumeration.
-     *
-     * Store per-combo: (c0, c1, cluster, opp_strength). */
-    typedef struct {
-        int c0, c1;
-        int cluster;
-        uint32_t opp_str;
-    } OppCombo;
+    /* Per cluster: opponent hands, and twice the hero's equity against them
+     * (win 2, tie 1), so the sums stay whole numbers. */
+    int *cnt = (int*)malloc((size_t)num_clusters * 2 * sizeof(int));
+    if (!cnt) return -1;
+    int *twice_eq = cnt + num_clusters;
 
-    OppCombo *combos = (OppCombo*)malloc(1326 * sizeof(OppCombo));
-    int n_combos = 0;
-    for (int c0 = 0; c0 < 52; c0++) {
-        if (board_blocked[c0]) continue;
-        for (int c1 = c0 + 1; c1 < 52; c1++) {
-            if (board_blocked[c1]) continue;
-            int cls = ochs_hand_to_class(c0, c1);
-            if (cls < 0) continue;
-            int cluster = ochs_cluster_of_169[cls];
-            if (cluster < 0 || cluster >= num_clusters) continue;
-            int opp7[7] = {board[0], board[1], board[2], board[3], board[4],
-                           c0, c1};
-            combos[n_combos].c0 = c0;
-            combos[n_combos].c1 = c1;
-            combos[n_combos].cluster = cluster;
-            combos[n_combos].opp_str = eval7(opp7);
-            n_combos++;
-        }
-    }
-
-    /* Per-cluster accumulators. Heap-alloc to allow num_clusters > 8 without
-     * requiring VLAs (MSVC-incompatible). */
-    double *sum_eq = (double*)malloc(num_clusters * sizeof(double));
-    int *cnt = (int*)malloc(num_clusters * sizeof(int));
-    if (!sum_eq || !cnt) { free(combos); free(sum_eq); free(cnt); return -1; }
-
-    /* Per-hand k-dim features */
     for (int h = 0; h < num_hands; h++) {
         int hc0 = hands[h][0], hc1 = hands[h][1];
         int hero7[7] = {board[0], board[1], board[2], board[3], board[4],
                         hc0, hc1};
         uint32_t hero_str = eval7(hero7);
+        uint8_t live[13];
+        memcpy(live, b.live, sizeof(live));
+        live[CARD_RANK(hc0)] &= (uint8_t)~(1u << CARD_SUIT(hc0));
+        live[CARD_RANK(hc1)] &= (uint8_t)~(1u << CARD_SUIT(hc1));
+        memset(cnt, 0, (size_t)num_clusters * 2 * sizeof(int));
 
-        for (int c = 0; c < num_clusters; c++) { sum_eq[c] = 0.0; cnt[c] = 0; }
-
-        for (int i = 0; i < n_combos; i++) {
-            int oc0 = combos[i].c0, oc1 = combos[i].c1;
-            if (oc0 == hc0 || oc0 == hc1 || oc1 == hc0 || oc1 == hc1) continue;
-            int cl = combos[i].cluster;
-            uint32_t os = combos[i].opp_str;
-            double eq;
-            if (hero_str > os) eq = 1.0;
-            else if (hero_str == os) eq = 0.5;
-            else eq = 0.0;
-            sum_eq[cl] += eq;
-            cnt[cl]++;
+        for (int i = 0; i < b.n_pairs; i++) {
+            const OchsRankPair *q = &b.pairs[i];
+            int score = hero_str > q->strength ? 2 : (hero_str == q->strength);
+            int hi = live[q->hi] & b.offsuit_mask, lo = live[q->lo] & b.offsuit_mask;
+            int offsuit;
+            if (q->hi == q->lo) {
+                int n = ochs_popcount4[hi];
+                offsuit = n * (n - 1) / 2;
+            } else {
+                offsuit = ochs_popcount4[hi] * ochs_popcount4[lo]
+                          - ochs_popcount4[hi & lo];
+                int suited = ochs_popcount4[live[q->hi] & live[q->lo] & b.suited_mask];
+                int cl = q->cluster_suited;
+                if (cl >= 0 && cl < num_clusters) {
+                    cnt[cl] += suited;
+                    twice_eq[cl] += suited * score;
+                }
+            }
+            int cl = q->cluster_offsuit;
+            if (cl >= 0 && cl < num_clusters) {
+                cnt[cl] += offsuit;
+                twice_eq[cl] += offsuit * score;
+            }
+        }
+        for (int i = 0; i < b.n_flush; i++) {
+            const OchsFlushHand *f = &b.flush[i];
+            if (f->c0 == hc0 || f->c0 == hc1 || f->c1 == hc0 || f->c1 == hc1) continue;
+            if (f->cluster < 0 || f->cluster >= num_clusters) continue;
+            cnt[f->cluster]++;
+            twice_eq[f->cluster] += hero_str > f->strength ? 2 : (hero_str == f->strength);
         }
 
         float *out = features + (size_t)h * num_clusters;
         for (int c = 0; c < num_clusters; c++) {
-            out[c] = (cnt[c] > 0) ? (float)(sum_eq[c] / cnt[c]) : 0.5f;
+            out[c] = (cnt[c] > 0) ? (float)(0.5 * twice_eq[c] / cnt[c]) : 0.5f;
         }
     }
 
-    free(combos);
-    free(sum_eq);
     free(cnt);
     return 0;
 }

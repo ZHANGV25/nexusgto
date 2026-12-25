@@ -11,8 +11,43 @@
 
 #include "card_abstraction.h"
 #include "hand_eval.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define CA_GROUP 4   /* centroids measured side by side */
+
+/* Regroup centroids as [group][dim][CA_GROUP]. Unused places in the last group
+ * are infinitely far away. */
+static void ca_group_centroids(const float *centroids, int k, int num_dims,
+                               float *groups) {
+    for (int c = 0; c < (k + CA_GROUP - 1) / CA_GROUP * CA_GROUP; c++) {
+        float *group = groups + (size_t)(c / CA_GROUP) * CA_GROUP * num_dims;
+        for (int dim = 0; dim < num_dims; dim++)
+            group[dim * CA_GROUP + c % CA_GROUP] =
+                c < k ? centroids[(size_t)c * num_dims + dim] : INFINITY;
+    }
+}
+
+/* Lowest index among the centroids nearest to f. */
+static int ca_nearest_in_groups(const float *f, int num_dims,
+                                const float *groups, int num_groups) {
+    float best_d = 1e30f;
+    int best = 0;
+    for (int g = 0; g < num_groups; g++) {
+        const float *group = groups + (size_t)g * CA_GROUP * num_dims;
+        float d[CA_GROUP] = {0.0f};
+        for (int dim = 0; dim < num_dims; dim++) {
+            for (int i = 0; i < CA_GROUP; i++) {
+                float diff = f[dim] - group[dim * CA_GROUP + i];
+                d[i] += diff * diff;
+            }
+        }
+        for (int i = 0; i < CA_GROUP; i++)
+            if (d[i] < best_d) { best_d = d[i]; best = g * CA_GROUP + i; }
+    }
+    return best;
+}
 
 int ca_assign_buckets_kmeans_nd(
     const float *features, int num_hands, int num_dims,
@@ -44,24 +79,17 @@ int ca_assign_buckets_kmeans_nd(
 
     int *counts = (int*)calloc(k, sizeof(int));
     float *sums = (float*)calloc((size_t)k * num_dims, sizeof(float));
+    int num_groups = (k + CA_GROUP - 1) / CA_GROUP;
+    float *groups = (float*)malloc((size_t)num_groups * CA_GROUP * num_dims * sizeof(float));
 
     for (int it = 0; it < n_iters; it++) {
         memset(counts, 0, k * sizeof(int));
         memset(sums, 0, (size_t)k * num_dims * sizeof(float));
+        ca_group_centroids(centroids, k, num_dims, groups);
 
         for (int h = 0; h < num_hands; h++) {
             const float *fh = features + (size_t)h * num_dims;
-            float best_d = 1e30f;
-            int best = 0;
-            for (int c = 0; c < k; c++) {
-                const float *cc = centroids + (size_t)c * num_dims;
-                float d = 0.0f;
-                for (int dim = 0; dim < num_dims; dim++) {
-                    float diff = fh[dim] - cc[dim];
-                    d += diff * diff;
-                }
-                if (d < best_d) { best_d = d; best = c; }
-            }
+            int best = ca_nearest_in_groups(fh, num_dims, groups, num_groups);
             bucket_out[h] = best;
             counts[best]++;
             float *sc = sums + (size_t)best * num_dims;
@@ -80,7 +108,7 @@ int ca_assign_buckets_kmeans_nd(
     int actual = 0;
     for (int c = 0; c < k; c++) if (counts[c] > 0) actual++;
 
-    free(centroids); free(counts); free(sums);
+    free(centroids); free(groups); free(counts); free(sums);
     return actual;
 }
 

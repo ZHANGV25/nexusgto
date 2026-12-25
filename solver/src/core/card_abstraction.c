@@ -3,7 +3,7 @@
  *
  * Uses hand_eval.h for 7-card evaluation via Monte Carlo sampling.
  * Designed for speed: ~1000 hands × 1000 samples = ~1M eval7 calls,
- * each taking ~200ns = ~0.2 seconds total on modern CPU.
+ * each taking ~10ns = ~0.01 seconds total on modern CPU.
  */
 
 #include "card_abstraction.h"
@@ -163,6 +163,10 @@ void ca_compute_features(
         board_blocked[board[i]] = 1;
 
     uint64_t rng = 0xFEA70BE12345678ULL;
+    int to_come = 5 - num_board;
+    int cards_needed = 2 + to_come;
+    uint64_t board_key = 0;
+    for (int i = 0; i < num_board; i++) board_key += poker_card_key(board[i]);
 
     for (int h = 0; h < num_hands; h++) {
         int c0 = hands[h][0], c1 = hands[h][1];
@@ -180,75 +184,59 @@ void ca_compute_features(
         int behind_now_win_later = 0, behind_now_total = 0;
         int ahead_now_lose_later = 0, ahead_now_total = 0;
 
-        int cards_needed = 2 + (5 - num_board);
-        if (n_avail < cards_needed) {
+        if (n_avail < cards_needed + to_come) {
             features[h][0] = 0.5f;
             features[h][1] = 0.0f;
             features[h][2] = 0.0f;
             continue;
         }
 
+        /* On a turn board the hero's strength depends on one more card only:
+         * 46 evaluations cover every sample. */
+        uint64_t hero_key = board_key + poker_card_key(c0) + poker_card_key(c1);
+        uint32_t hero_on_river[52];
+        if (num_board == 4)
+            for (int i = 0; i < n_avail; i++)
+                hero_on_river[avail[i]] = eval7_key(hero_key + poker_card_key(avail[i]));
+
         for (int s = 0; s < n_samples; s++) {
+            /* avail[0..1] is the opponent, then the cards that complete the
+             * board, then as many cards that are independent of both. */
             partial_shuffle(avail, n_avail, cards_needed, &rng);
-            int oc0 = avail[0], oc1 = avail[1];
+            uint64_t opp_key = board_key + poker_card_key(avail[0])
+                               + poker_card_key(avail[1]);
+            const int *final_cards = avail + 2;
+            const int *current_cards = avail + cards_needed;
+            uint64_t final_key = 0, current_key = 0;
+            for (int i = 0; i < to_come; i++) {
+                final_key += poker_card_key(final_cards[i]);
+                current_key += poker_card_key(current_cards[i]);
+            }
 
-            int full_board[5];
-            memcpy(full_board, board, num_board * sizeof(int));
-            for (int b = num_board; b < 5; b++)
-                full_board[b] = avail[2 + (b - num_board)];
-
-            /* Evaluate at full board (5 cards) for EHS */
-            int hero7_full[7] = {full_board[0], full_board[1], full_board[2],
-                                  full_board[3], full_board[4], c0, c1};
-            int opp7_full[7] = {full_board[0], full_board[1], full_board[2],
-                                 full_board[3], full_board[4], oc0, oc1};
-            uint32_t hero_full = eval7(hero7_full);
-            uint32_t opp_full = eval7(opp7_full);
+            uint32_t hero_full = num_board == 4 ? hero_on_river[final_cards[0]]
+                                                : eval7_key(hero_key + final_key);
+            uint32_t opp_full = eval7_key(opp_key + final_key);
 
             if (hero_full > opp_full) wins++;
             else if (hero_full == opp_full) ties++;
             total++;
 
-            /* Hand potential: compare "current" vs "final" strength.
-             * Current = strength using only the board cards dealt so far.
-             * Final = strength using the complete 5-card board.
-             * eval7 needs 7 cards. With < 5 board cards, pad the
-             * current board with INDEPENDENT random cards (not the actual
-             * future cards used in full_board). This ensures "current" and
-             * "final" evaluations can differ, enabling PPot/NPot > 0.
-             * Use cards from the END of the avail array (after the ones
-             * used for opp hand + board completion). */
+            /* Hand potential compares "current" with final strength. An
+             * evaluation needs 7 cards, so the current board is padded with
+             * the independent cards, never with the ones that complete it:
+             * that is what lets the two differ (PPot/NPot > 0). */
             if (num_board < 5) {
-                int hero_cur[7], opp_cur[7];
-                for (int i = 0; i < num_board; i++) {
-                    hero_cur[i] = board[i];
-                    opp_cur[i] = board[i];
-                }
-                /* Pad with cards from the tail of avail (independent of
-                 * the future board cards at avail[2..cards_needed-1]) */
-                int pad_src = cards_needed; /* start after used cards */
-                for (int i = num_board; i < 5; i++) {
-                    int pad_card = (pad_src < n_avail) ? avail[pad_src++] : avail[0];
-                    hero_cur[i] = pad_card;
-                    opp_cur[i] = pad_card;
-                }
-                hero_cur[5] = c0; hero_cur[6] = c1;
-                opp_cur[5] = oc0; opp_cur[6] = oc1;
-                uint32_t hc = eval7(hero_cur);
-                uint32_t oc = eval7(opp_cur);
+                uint32_t hc = num_board == 4 ? hero_on_river[current_cards[0]]
+                                             : eval7_key(hero_key + current_key);
+                uint32_t oc = eval7_key(opp_key + current_key);
 
-                int cur_ahead = (hc > oc);
-                int cur_behind = (hc < oc);
-                int final_win = (hero_full > opp_full);
-                int final_lose = (hero_full < opp_full);
-
-                if (cur_behind) {
+                if (hc < oc) {
                     behind_now_total++;
-                    if (final_win) behind_now_win_later++;
+                    if (hero_full > opp_full) behind_now_win_later++;
                 }
-                if (cur_ahead) {
+                if (hc > oc) {
                     ahead_now_total++;
-                    if (final_lose) ahead_now_lose_later++;
+                    if (hero_full < opp_full) ahead_now_lose_later++;
                 }
             }
         }
