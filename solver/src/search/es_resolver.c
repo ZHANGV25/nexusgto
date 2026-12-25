@@ -268,11 +268,13 @@ static inline int es_enumerate_opponent(const ESResolver *r) {
 /* Exact betting-closed leaf caches are keyed by NODE rather than leaf_idx:
  * board, bets, and the active set are node state, while leaf_idx only selects
  * an eager oracle table cell. Runouts initially exclude the node board only;
- * the fixed sampled hole cards are filtered on each exact-value call. */
+ * the fixed sampled hole cards are filtered on each exact-value call. The
+ * arrays depend on the board alone, so leaves with one board share them. */
 static void es_clear_exact_allin_cache(ESResolver *r) {
     if (!r) return;
     if (r->exact_allin_leaf_cache) {
         for (int i = 0; i < r->num_nodes; i++) {
+            if (r->exact_allin_leaf_cache[i].borrowed) continue;
             free(r->exact_allin_leaf_cache[i].runout_masks);
             free(r->exact_allin_leaf_cache[i].strengths);
         }
@@ -305,6 +307,14 @@ static int es_build_exact_allin_leaf_cache(ESResolver *r, int node_idx) {
         }
         board_mask |= 1ULL << card;
     }
+    for (int i = 0; i < node_idx; i++) {
+        if (r->exact_allin_leaf_flags[i]
+            && r->exact_allin_leaf_cache[i].board_mask == board_mask) {
+            *cache = r->exact_allin_leaf_cache[i];
+            cache->borrowed = 1;
+            return 0;
+        }
+    }
     cache->board_mask = board_mask;
 
     int missing = 5 - nb;
@@ -313,41 +323,41 @@ static int es_build_exact_allin_leaf_cache(ESResolver *r, int node_idx) {
              : (missing == 1 ? available
                               : available * (available - 1) / 2);
     cache->num_runouts = nr;
+    int row_len = (nr + ES_RUNOUT_BLOCK - 1) / ES_RUNOUT_BLOCK * ES_RUNOUT_BLOCK;
+    cache->row_len = row_len;
     cache->runout_masks = (uint64_t *)malloc((size_t)nr * sizeof(uint64_t));
-    size_t runout_card_count = (size_t)nr * (size_t)missing;
-    uint8_t *runout_cards = runout_card_count > 0
-        ? (uint8_t *)malloc(runout_card_count * sizeof(uint8_t)) : NULL;
-    if (!cache->runout_masks || (runout_card_count > 0 && !runout_cards)) {
-        free(runout_cards);
+    uint64_t *runout_keys = (uint64_t *)malloc((size_t)nr * sizeof(uint64_t));
+    if (!cache->runout_masks || !runout_keys) {
+        free(runout_keys);
         es_set_error("OOM exact all-in runouts at node %d (%d runouts)",
                      node_idx, nr);
         return -1;
     }
 
+    uint64_t board_key = 0;
+    for (int b = 0; b < nb; b++) board_key += poker_card_key(nd->board_cards[b]);
     int ri = 0;
     if (missing == 0) {
+        runout_keys[ri] = board_key;
         cache->runout_masks[ri++] = 0;
     } else if (missing == 1) {
         for (int c = 0; c < 52; c++) {
             if (board_mask & (1ULL << c)) continue;
-            cache->runout_masks[ri] = 1ULL << c;
-            runout_cards[ri] = (uint8_t)c;
-            ri++;
+            runout_keys[ri] = board_key + poker_card_key(c);
+            cache->runout_masks[ri++] = 1ULL << c;
         }
     } else {
         for (int c0 = 0; c0 < 52; c0++) {
             if (board_mask & (1ULL << c0)) continue;
             for (int c1 = c0 + 1; c1 < 52; c1++) {
                 if (board_mask & (1ULL << c1)) continue;
-                cache->runout_masks[ri] = (1ULL << c0) | (1ULL << c1);
-                runout_cards[(size_t)ri * 2] = (uint8_t)c0;
-                runout_cards[(size_t)ri * 2 + 1] = (uint8_t)c1;
-                ri++;
+                runout_keys[ri] = board_key + poker_card_key(c0) + poker_card_key(c1);
+                cache->runout_masks[ri++] = (1ULL << c0) | (1ULL << c1);
             }
         }
     }
     if (ri != nr) {
-        free(runout_cards);
+        free(runout_keys);
         es_set_error("exact all-in runout count mismatch at node %d (%d != %d)",
                      node_idx, ri, nr);
         return -1;
@@ -357,25 +367,25 @@ static int es_build_exact_allin_leaf_cache(ESResolver *r, int node_idx) {
     for (int p = 0; p < r->np; p++) {
         int nh = t->num_hands[p];
         if (nh < 0 || nh > SS_MAX_HANDS) {
-            free(runout_cards);
+            free(runout_keys);
             es_set_error("exact all-in player %d has num_hands=%d", p, nh);
             return -1;
         }
         cache->hand_base[p] = total_hands;
         total_hands += (size_t)nh;
     }
-    if (total_hands > SIZE_MAX / (size_t)nr
-        || total_hands * (size_t)nr > SIZE_MAX / sizeof(uint32_t)) {
-        free(runout_cards);
+    if (total_hands > SIZE_MAX / (size_t)row_len
+        || total_hands * (size_t)row_len > SIZE_MAX / sizeof(uint32_t)) {
+        free(runout_keys);
         es_set_error("exact all-in strength cache size overflow at node %d",
                      node_idx);
         return -1;
     }
-    size_t strength_count = total_hands * (size_t)nr;
+    size_t strength_count = total_hands * (size_t)row_len;
     cache->strengths = (uint32_t *)calloc(
         strength_count > 0 ? strength_count : 1, sizeof(uint32_t));
     if (!cache->strengths) {
-        free(runout_cards);
+        free(runout_keys);
         es_set_error("OOM exact all-in strengths at node %d (%zu entries)",
                      node_idx, strength_count);
         return -1;
@@ -386,7 +396,7 @@ static int es_build_exact_allin_leaf_cache(ESResolver *r, int node_idx) {
             int c0 = t->hands[p][h][0];
             int c1 = t->hands[p][h][1];
             if (c0 < 0 || c0 >= 52 || c1 < 0 || c1 >= 52 || c0 == c1) {
-                free(runout_cards);
+                free(runout_keys);
                 es_set_error("exact all-in player %d hand %d is invalid (%d,%d)",
                              p, h, c0, c1);
                 return -1;
@@ -394,22 +404,15 @@ static int es_build_exact_allin_leaf_cache(ESResolver *r, int node_idx) {
             uint64_t hand_mask = (1ULL << c0) | (1ULL << c1);
             if (hand_mask & board_mask) continue;
             uint32_t *row = cache->strengths
-                + (cache->hand_base[p] + (size_t)h) * (size_t)nr;
+                + (cache->hand_base[p] + (size_t)h) * (size_t)row_len;
+            uint64_t hand_key = poker_card_key(c0) + poker_card_key(c1);
             for (int rix = 0; rix < nr; rix++) {
                 if (cache->runout_masks[rix] & hand_mask) continue;
-                int board[5];
-                for (int b = 0; b < nb; b++) board[b] = nd->board_cards[b];
-                for (int b = 0; b < missing; b++)
-                    board[nb + b] = runout_cards[(size_t)rix * missing + b];
-                int cards[7] = {
-                    board[0], board[1], board[2], board[3], board[4], c0, c1
-                };
-                uint32_t strength = eval7(cards);
-                row[rix] = strength ? strength : 1;
+                row[rix] = eval7_key(runout_keys[rix] + hand_key);
             }
         }
     }
-    free(runout_cards);
+    free(runout_keys);
     return 0;
 }
 
@@ -445,9 +448,6 @@ int es_prepare_exact_allin_leaves(ESResolver *r) {
     }
 
     if (flagged > 0) {
-        /* Normally initialized by hand_eval_table.c's loader constructor;
-         * explicit initialization pins the cache-build contract as well. */
-        poker_eval5_table_init();
         for (int i = 0; i < r->num_nodes; i++) {
             if (!r->exact_allin_leaf_flags[i]) continue;
             if (es_build_exact_allin_leaf_cache(r, i) != 0) {
@@ -1279,7 +1279,7 @@ static double es_exact_allin_leaf_value(ESResolver *r, int node_idx,
             if (!nd->active_players[p]) continue;
             const uint32_t *row = cache->strengths
                 + (cache->hand_base[p] + (size_t)selected[p])
-                  * (size_t)cache->num_runouts;
+                  * (size_t)cache->row_len;
             uint32_t s = row[ri];
             if (s == 0) { valid = 0; break; }
             strength[p] = s;
@@ -1306,6 +1306,147 @@ static double es_exact_allin_leaf_value(ESResolver *r, int node_idx,
         valid_runouts++;
     }
     return valid_runouts > 0 ? payoff_sum / (double)valid_runouts : 0.0;
+}
+
+/* The opponents' side of one flagged leaf for fixed sampled hands: everything
+ * that does not depend on the traverser's hand. */
+typedef struct {
+    int32_t best[ES_MAX_RUNOUTS];   /* best opponent strength; INT32_MAX if an
+                                     * opponent's card is in the runout */
+    uint8_t nwin[ES_MAX_RUNOUTS];   /* winners if the traverser ties with best */
+    int num_valid;                  /* runouts dealt from the unseen cards */
+    int num_shared;                 /* runouts where 2+ opponents tie for best */
+    int shared_runout[ES_MAX_RUNOUTS];
+} ESAllinOpponents;
+
+static void es_allin_opponents(const ESResolver *r, const SSNode *nd,
+                               const ESExactAllinLeafCache *cache,
+                               int traverser, const int *opp_sampled,
+                               ESAllinOpponents *o) {
+    const uint32_t *rows[SS_MAX_PLAYERS];
+    int n = 0;
+    for (int p = 0; p < r->np; p++) {
+        if (p == traverser || !nd->active_players[p]) continue;
+        rows[n++] = cache->strengths
+            + (cache->hand_base[p] + (size_t)opp_sampled[p]) * (size_t)cache->row_len;
+    }
+    int unseen = 52 - nd->num_board - 2 * (n + 1);
+    int missing = 5 - nd->num_board;
+    o->num_valid = missing == 0 ? 1
+                   : (missing == 1 ? unseen : unseen * (unseen - 1) / 2);
+    o->num_shared = 0;
+    for (int ri = 0; ri < cache->row_len; ri++) {
+        uint32_t best = 0;
+        int nwin = 1, valid = ri < cache->num_runouts;
+        for (int k = 0; k < n; k++) {
+            uint32_t s = rows[k][ri];
+            if (s == 0) valid = 0;
+            nwin = s > best ? 2 : nwin + (s == best);
+            if (s > best) best = s;
+        }
+        o->best[ri] = valid ? (int32_t)best : INT32_MAX;
+        o->nwin[ri] = (uint8_t)nwin;
+        if (valid && nwin > 2) o->shared_runout[o->num_shared++] = ri;
+    }
+}
+
+/* Sum of the traverser's payoffs in runout order, for splits that are not
+ * exact in a double (a third of a chip), where the order decides the last bit. */
+static double es_allin_sum_in_order(const int32_t *row, int row_len,
+                                    const ESAllinOpponents *o,
+                                    double pot, double my_bet) {
+    enum { LOSE = 0, WIN = 1, BLOCKED = SS_MAX_PLAYERS + 1 };
+    double pay[SS_MAX_PLAYERS + 2];     /* by number of winners */
+    pay[LOSE] = 0.0 - my_bet;
+    for (int nwin = WIN; nwin <= SS_MAX_PLAYERS; nwin++)
+        pay[nwin] = pot / (double)nwin - my_bet;
+    pay[BLOCKED] = 0.0;
+    double sum = 0.0;
+    for (int ri = 0; ri < row_len; ri++) {
+        int32_t s = row[ri], best = o->best[ri];
+        int k = s > best ? WIN : LOSE;
+        k = s == best ? o->nwin[ri] : k;
+        k = (s == 0) | (best == INT32_MAX) ? BLOCKED : k;
+        sum += pay[k];
+    }
+    return sum;
+}
+
+/* es_exact_allin_leaf_value for every live traverser hand against one opponent
+ * sample, with the same result bit for bit. In a single pot each runout pays
+ * pot - bet, pot / nwin - bet or -bet. While pot / nwin is a whole number of
+ * chips or a half or quarter, every partial sum is exact, so counting wins and
+ * ties gives the same double as adding the runouts one by one. */
+static void es_exact_allin_leaf_values(ESResolver *r, int node_idx, int traverser,
+                                       const int *opp_sampled, const int *dead,
+                                       int nh, double *out_vals) {
+    const SSTreeData *t = r->tree;
+    const SSNode *nd = &t->nodes[node_idx];
+    const ESExactAllinLeafCache *cache = &r->exact_allin_leaf_cache[node_idx];
+    int sampled[SS_MAX_PLAYERS];
+    for (int p = 0; p < r->np; p++) sampled[p] = opp_sampled[p];
+
+    int countable = nd->active_players[traverser] && r->root_pot_count == 0
+                    && cache->num_runouts > 0 && cache->strengths
+                    && es_showdown_is_single_pot(nd, r->np);
+    uint64_t used = cache->board_mask;
+    for (int p = 0; p < r->np && countable; p++) {
+        if (p == traverser || !nd->active_players[p]) continue;
+        int h = opp_sampled[p];
+        if (h < 0 || h >= t->num_hands[p]) { countable = 0; break; }
+        uint64_t mask = (1ULL << t->hands[p][h][0]) | (1ULL << t->hands[p][h][1]);
+        if (mask & used) countable = 0;
+        used |= mask;
+    }
+    if (!countable) {
+        for (int h = 0; h < nh; h++) {
+            if (dead[h]) { out_vals[h] = 0.0; continue; }
+            sampled[traverser] = h;
+            out_vals[h] = es_exact_allin_leaf_value(r, node_idx, traverser, sampled);
+        }
+        return;
+    }
+
+    ESAllinOpponents opp;
+    es_allin_opponents(r, nd, cache, traverser, opp_sampled, &opp);
+    double pot = (double)nd->pot;
+    double my_bet = es_my_bet(r, node_idx, nd, traverser);
+
+    for (int h = 0; h < nh; h++) {
+        const int *hand = t->hands[traverser][h];
+        if (dead[h] || (used & ((1ULL << hand[0]) | (1ULL << hand[1])))) {
+            out_vals[h] = 0.0;
+            continue;
+        }
+        const int32_t *row = (const int32_t *)cache->strengths
+            + (cache->hand_base[traverser] + (size_t)h) * (size_t)cache->row_len;
+        int wins = 0, ties = 0;
+        for (int ri = 0; ri < cache->row_len; ri += ES_RUNOUT_BLOCK) {
+            for (int k = 0; k < ES_RUNOUT_BLOCK; k++) {
+                wins += row[ri + k] > opp.best[ri + k];
+                ties += row[ri + k] == opp.best[ri + k];
+            }
+        }
+        int ties_of[SS_MAX_PLAYERS + 1] = {0};
+        int exact = 1;
+        for (int i = 0; ties > 0 && i < opp.num_shared; i++) {
+            int ri = opp.shared_runout[i], nwin = opp.nwin[ri];
+            if (row[ri] != opp.best[ri]) continue;
+            ties_of[nwin]++;
+            ties--;
+            if (nwin != 4 && nd->pot % nwin != 0) { exact = 0; break; }
+        }
+        double sum;
+        if (exact) {
+            ties_of[2] = ties;
+            sum = (double)wins * pot - (double)opp.num_valid * my_bet;
+            for (int nwin = 2; nwin <= r->np; nwin++)
+                sum += (double)ties_of[nwin] * (pot / (double)nwin);
+        } else {
+            sum = es_allin_sum_in_order(row, cache->row_len, &opp, pot, my_bet);
+        }
+        out_vals[h] = sum / (double)opp.num_valid;
+    }
 }
 
 double es_leaf_payoff(ESResolver *r, int node_idx, int traverser,
@@ -1739,7 +1880,7 @@ static void es_traverse_vec(ESResolver *r, int node_idx, int traverser,
         /* Vector leaf oracle: one call values every live
          * traverser hand in ONE sampled world (runout + opponent biases drawn
          * once per visit), so the hand vector is coherent. Exact betting-
-         * closed leaves keep the per-hand exact path below;
+         * closed leaves never reach it;
          * the carry convention matches es_leaf_payoff. */
         int exact_here = r->exact_allin_leaves && r->exact_allin_ready
                          && r->exact_allin_leaf_flags
@@ -1753,6 +1894,12 @@ static void es_traverse_vec(ESResolver *r, int node_idx, int traverser,
                           opp_sampled, nd, rng, nh, dead, out_vals);
             for (int h = 0; h < nh; h++)
                 out_vals[h] = dead[h] ? 0.0 : out_vals[h] - carry;
+            return;
+        }
+        if (exact_here) {
+            for (int h = 0; h < nh; h++) local->leaf_rollouts += !dead[h];
+            es_exact_allin_leaf_values(r, node_idx, traverser, opp_sampled,
+                                       dead, nh, out_vals);
             return;
         }
         /* Per-hand oracle: set sampled[traverser] = hand h's slot, read the

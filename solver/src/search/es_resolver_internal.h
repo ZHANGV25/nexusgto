@@ -26,12 +26,19 @@
 /* Immutable exact-showdown cache for one betting-closed depth-limit leaf.
  * Runouts are board-only candidates; the hot path filters the sampled hole
  * cards with runout_masks before reading the hand-major strength rows. */
+#define ES_RUNOUT_BLOCK 8         /* strength rows are padded to this length */
+#define ES_MAX_RUNOUTS 1176       /* C(49, 2): flop leaf, turn and river to come */
+
 typedef struct {
+    int borrowed;                 /* arrays belong to an earlier leaf with the
+                                   * same board */
     int num_runouts;
+    int row_len;                  /* num_runouts rounded up to ES_RUNOUT_BLOCK */
     uint64_t board_mask;
     uint64_t *runout_masks;       /* [num_runouts] */
     size_t hand_base[SS_MAX_PLAYERS];
-    uint32_t *strengths;          /* [(sum num_hands) * num_runouts] */
+    uint32_t *strengths;          /* [(sum num_hands) * row_len]; 0 = the runout
+                                   * holds one of the hand's cards, or padding */
 } ESExactAllinLeafCache;
 
 /* Full ESResolver state — defined here so es_resolver_reach.c sees the

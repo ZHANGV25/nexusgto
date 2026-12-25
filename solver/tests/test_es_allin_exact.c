@@ -500,14 +500,110 @@ static void test_impossible_sampled_worlds_are_neutral(void) {
     free(board_f);
 }
 
+static uint64_t range_rng = 88172645463325252ULL;
+
+static int range_rng_int(int n) {
+    range_rng ^= range_rng << 13;
+    range_rng ^= range_rng >> 7;
+    range_rng ^= range_rng << 17;
+    return (int)(range_rng % (uint64_t)n);
+}
+
+/* A folded hand still holds its two cards, so a deal that gives one of them to
+ * the traverser as well (or the traverser's folded cards to a live player) is
+ * impossible. The solver marks it dead and the vector path gives it 0; the
+ * scalar helper is never asked for one and does not check. */
+static int is_dead_through_a_fold(const LeafFixture *f, int np, const int *active,
+                                  int trav, const int *sampled) {
+    const int *mine = f->tree.hands[trav][sampled[trav]];
+    for (int p = 0; p < np; p++) {
+        if (p == trav || (active[p] && active[trav])) continue;
+        const int *other = f->tree.hands[p][sampled[p]];
+        if (mine[0] == other[0] || mine[0] == other[1]
+            || mine[1] == other[0] || mine[1] == other[1]) return 1;
+    }
+    return 0;
+}
+
+/* The vector path counts wins and ties over the runouts; the scalar path adds
+ * the payoffs one runout at a time. The two must return the same double. */
+static void check_vector_equals_scalar(int np, const int *board, int nb, int pot,
+                                       const int *bets, const int *active) {
+    enum { NH = 40 };
+    int hands[SS_MAX_PLAYERS][2] = {{0}};
+    LeafFixture *f = make_leaf_fixture(np, board, nb, pot, bets, active, 100, hands);
+    CHECK(f != NULL, "allocated ranged fixture");
+    if (!f) return;
+    for (int p = 0; p < np; p++) {
+        f->tree.num_hands[p] = NH;
+        for (int h = 0; h < NH;) {
+            int c0 = range_rng_int(52), c1 = range_rng_int(52);
+            if (c0 == c1 || card_in_prefix(board, nb, c0) || card_in_prefix(board, nb, c1))
+                continue;
+            f->tree.hands[p][h][0] = c0;
+            f->tree.hands[p][h][1] = c1;
+            f->tree.weights[p][h++] = 1.0f;
+        }
+    }
+    float table[SS_MAX_PLAYERS] = {0.0f};
+    void *ctx = NULL;
+    ESResolver *r = make_table_resolver(f, table, &ctx, 88);
+    CHECK(r != NULL, "created ranged resolver");
+    if (!r) { free(f); return; }
+    es_set_exact_allin_leaves(r, 1);
+    int different = 0, compared = 0;
+    for (int trial = 0; trial < 2; trial++) {
+        int sampled[SS_MAX_PLAYERS];
+        for (int p = 0; p < np; p++) sampled[p] = range_rng_int(NH);
+        for (int p = 0; p < np; p++) {
+            int mine = sampled[p];
+            for (int h = 0; h < NH; h++) {
+                sampled[p] = h;
+                if (is_dead_through_a_fold(f, np, active, p, sampled)) continue;
+                compared++;
+                if (es_test_leaf_value(r, 0, p, sampled)
+                    != es_test_leaf_value_vec(r, 0, p, sampled)) different++;
+            }
+            sampled[p] = mine;
+        }
+    }
+    CHECK(compared > NH, "compared enough hands");
+    CHECK(different == 0, "vector leaf equals scalar leaf bit for bit");
+    es_free(r);
+    es_free_oracle_ctx(ctx);
+    free(f);
+}
+
+static void test_vector_equals_scalar_on_ranges(void) {
+    const int dry[5] = {1, 23, 34, 40, 10};
+    const int ties[5] = {32, 37, 42, 47, 0};  /* Tc Jd Qh Ks: chops are common */
+    const int level[SS_MAX_PLAYERS] = {100, 100, 100, 100, 100, 100};
+    const int uneven[SS_MAX_PLAYERS] = {100, 60, 100, 100, 100, 100};
+    const int everyone[SS_MAX_PLAYERS] = {1, 1, 1, 1, 1, 1};
+    const int one_folded[SS_MAX_PLAYERS] = {1, 0, 1, 1, 1, 1};
+    for (int np = 2; np <= 5; np++) {
+        for (int nb = 3; nb <= 5; nb++) {
+            for (int odd = 0; odd < 3; odd++) {   /* a third of the pot is whole or not */
+                int pot = 100 * np + 60 + odd;
+                check_vector_equals_scalar(np, dry, nb, pot, level, everyone);
+                check_vector_equals_scalar(np, ties, nb, pot, level, everyone);
+                if (np > 2) {
+                    check_vector_equals_scalar(np, ties, nb, pot, uneven, everyone);
+                    check_vector_equals_scalar(np, ties, nb, pot, level, one_folded);
+                }
+            }
+        }
+    }
+}
+
 int main(void) {
-    poker_eval5_table_init();
     test_turn_exact_both_traversers_and_paths();
     test_always_win_loss_and_tie();
     test_flop_990_runouts();
     test_three_player_layered_allin();
     test_table_fallbacks();
     test_impossible_sampled_worlds_are_neutral();
+    test_vector_equals_scalar_on_ranges();
 
     printf("[test_es_allin_exact] passed=%d failed=%d\n", passed, failed);
     return failed == 0 ? 0 : 1;
