@@ -500,6 +500,75 @@ static void test_impossible_sampled_worlds_are_neutral(void) {
     free(board_f);
 }
 
+static void test_last_player_takes_the_pot(void) {
+    const int board[3] = {1, 23, 34};
+    const int bets[2] = {100, 100};
+    const int active[2] = {1, 0};
+    const int hands[SS_MAX_PLAYERS][2] = {{44, 4}, {40, 8}};
+    const int sampled[2] = {0, 0};
+    float table[2] = {-999.0f, 999.0f};
+    LeafFixture *f = make_leaf_fixture(2, board, 3, 300, bets, active, 100, hands);
+    CHECK(f != NULL, "allocated last-player fixture");
+    if (!f) return;
+    void *ctx = NULL;
+    ESResolver *r = make_table_resolver(f, table, &ctx, 99);
+    CHECK(r != NULL, "created last-player resolver");
+    if (!r) { free(f); return; }
+    es_set_exact_allin_leaves(r, 1);
+    CHECK_CLOSE(es_test_leaf_value(r, 0, 0, sampled), 200.0, 0.0,
+                "scalar: the last player wins the pot minus own bet");
+    CHECK_CLOSE(es_test_leaf_value_vec(r, 0, 0, sampled), 200.0, 0.0,
+                "vector: the last player wins the pot minus own bet");
+    es_free(r);
+    es_free_oracle_ctx(ctx);
+    free(f);
+}
+
+/* Leaves with one board share a strength table, in whatever order they hold its
+ * cards. A leaf with another board must not. */
+static void test_leaves_share_strengths_only_on_one_board(void) {
+    enum { N = 3 };
+    const int boards[N][4] = {{0, 1, 2, 3}, {33, 24, 10, 17}, {3, 1, 0, 2}};
+    const int bets[2] = {100, 100};
+    const int active[2] = {1, 1};
+    const int hands[SS_MAX_PLAYERS][2] = {{44, 4}, {40, 8}};
+    const int sampled[2] = {0, 0};
+    float table[2 * N] = {0.0f};
+    SSNode nodes[N];
+    int leaf_nodes[N];
+    HUExact exact[N];
+    LeafFixture *f = NULL;
+    for (int i = 0; i < N; i++) {
+        free(f);
+        f = make_leaf_fixture(2, boards[i], 4, 300, bets, active, 100, hands);
+        CHECK(f != NULL, "allocated leaf of the three-leaf fixture");
+        if (!f) return;
+        nodes[i] = f->node;
+        nodes[i].leaf_idx = leaf_nodes[i] = i;
+        exact[i] = enumerate_hu(boards[i], 4, 300, bets, hands);
+    }
+    CHECK(exact[0].value[0] != exact[1].value[0], "the two boards differ in value");
+    f->tree.nodes = nodes;
+    f->tree.leaf_node_indices = leaf_nodes;
+    f->tree.num_nodes = f->tree.num_leaves = f->tree.num_leaf_nodes = N;
+    void *ctx = NULL;
+    ESResolver *r = make_table_resolver(f, table, &ctx, 101);
+    CHECK(r != NULL, "created three-leaf resolver");
+    if (!r) { free(f); return; }
+    es_set_exact_allin_leaves(r, 1);
+    for (int i = 0; i < N; i++) {
+        for (int p = 0; p < 2; p++) {
+            CHECK_CLOSE(es_test_leaf_value(r, i, p, sampled), exact[i].value[p], 1e-9,
+                        "scalar leaf uses its own board");
+            CHECK_CLOSE(es_test_leaf_value_vec(r, i, p, sampled), exact[i].value[p], 1e-9,
+                        "vector leaf uses its own board");
+        }
+    }
+    es_free(r);
+    es_free_oracle_ctx(ctx);
+    free(f);
+}
+
 static uint64_t range_rng = 88172645463325252ULL;
 
 static int range_rng_int(int n) {
@@ -581,12 +650,14 @@ static void test_vector_equals_scalar_on_ranges(void) {
     const int uneven[SS_MAX_PLAYERS] = {100, 60, 100, 100, 100, 100};
     const int everyone[SS_MAX_PLAYERS] = {1, 1, 1, 1, 1, 1};
     const int one_folded[SS_MAX_PLAYERS] = {1, 0, 1, 1, 1, 1};
+    const int one_left[SS_MAX_PLAYERS] = {0, 1, 0, 0, 0, 0};
     for (int np = 2; np <= 5; np++) {
         for (int nb = 3; nb <= 5; nb++) {
             for (int odd = 0; odd < 3; odd++) {   /* a third of the pot is whole or not */
                 int pot = 100 * np + 60 + odd;
                 check_vector_equals_scalar(np, dry, nb, pot, level, everyone);
                 check_vector_equals_scalar(np, ties, nb, pot, level, everyone);
+                check_vector_equals_scalar(np, dry, nb, pot, level, one_left);
                 if (np > 2) {
                     check_vector_equals_scalar(np, ties, nb, pot, uneven, everyone);
                     check_vector_equals_scalar(np, ties, nb, pot, level, one_folded);
@@ -603,6 +674,8 @@ int main(void) {
     test_three_player_layered_allin();
     test_table_fallbacks();
     test_impossible_sampled_worlds_are_neutral();
+    test_last_player_takes_the_pot();
+    test_leaves_share_strengths_only_on_one_board();
     test_vector_equals_scalar_on_ranges();
 
     printf("[test_es_allin_exact] passed=%d failed=%d\n", passed, failed);

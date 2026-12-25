@@ -1389,16 +1389,18 @@ static void es_exact_allin_leaf_values(ESResolver *r, int node_idx, int traverse
     int countable = nd->active_players[traverser] && r->root_pot_count == 0
                     && cache->num_runouts > 0 && cache->strengths
                     && es_showdown_is_single_pot(nd, r->np);
+    int opponents = 0;
     uint64_t used = cache->board_mask;
     for (int p = 0; p < r->np && countable; p++) {
         if (p == traverser || !nd->active_players[p]) continue;
+        opponents++;
         int h = opp_sampled[p];
         if (h < 0 || h >= t->num_hands[p]) { countable = 0; break; }
         uint64_t mask = (1ULL << t->hands[p][h][0]) | (1ULL << t->hands[p][h][1]);
         if (mask & used) countable = 0;
         used |= mask;
     }
-    if (!countable) {
+    if (!countable || opponents == 0) {
         for (int h = 0; h < nh; h++) {
             if (dead[h]) { out_vals[h] = 0.0; continue; }
             sampled[traverser] = h;
