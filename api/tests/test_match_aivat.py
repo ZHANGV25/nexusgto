@@ -1,12 +1,16 @@
 """Tests for scripts/match_aivat.py (no blueprint; fake evaluator unless noted)."""
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from app.engine.agent.strategy_source import ActionMix
 from scripts import match_aivat, run_match
 
+REPO = Path(__file__).resolve().parents[2]
 FOLDED_EXCEPT = lambda *live: tuple(seat not in live for seat in range(6))  # noqa: E731
 
 
@@ -170,11 +174,19 @@ def test_aa_match_with_aivat_keeps_exact_null(fake_evaluator):
 
 
 def test_c_evaluator_is_found_without_poker_solver_path(monkeypatch):
-    build = match_aivat._API_ROOT.parent / "solver" / "build"
-    if not any((build / name).is_file() for name in match_aivat._C_LIBRARY_NAMES):
+    ext = ".dll" if sys.platform == "win32" else ".so"
+    if not (REPO / "solver" / "build" / f"hand_eval_batch{ext}").is_file():
         pytest.skip("hand_eval_batch library not built")
     monkeypatch.delenv("POKER_SOLVER_PATH", raising=False)
     assert match_aivat._load_c_eval7() is not None
+
+
+def test_c_library_built_for_another_system_is_ignored(monkeypatch, tmp_path):
+    other = ".so" if sys.platform == "win32" else ".dll"
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / f"hand_eval_batch{other}").write_bytes(b"not for this system")
+    monkeypatch.setenv("POKER_SOLVER_PATH", str(tmp_path))
+    assert match_aivat._load_c_eval7() is None
 
 
 def test_c_and_python_evaluators_order_hands_identically():

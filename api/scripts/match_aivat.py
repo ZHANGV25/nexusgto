@@ -44,7 +44,7 @@ N_SEATS = run_match.N_SEATS
 PREFLOP_BOARD_SAMPLES = 512
 ESTIMATOR = "aivat_frozen_pot_omniscient_v1"
 _BOARD_COUNT_BY_STREET = {0: 0, 1: 3, 2: 4, 3: 5}
-_C_LIBRARY_NAMES = ("hand_eval_batch.so", "hand_eval_batch.dll")
+_C_LIBRARY = "hand_eval_batch" + (".dll" if sys.platform == "win32" else ".so")
 
 Chips = Tuple[Tuple[int, ...], Tuple[bool, ...]]
 
@@ -72,32 +72,30 @@ def _python_eval7_batch(cards: np.ndarray) -> np.ndarray:
 
 def _load_c_eval7() -> Optional[Callable[[np.ndarray], np.ndarray]]:
     root = os.environ.get("POKER_SOLVER_PATH") or str(_API_ROOT.parent / "solver")
-    for name in _C_LIBRARY_NAMES:
-        path = Path(root) / "build" / name
-        if not path.is_file():
-            continue
-        batch = ctypes.CDLL(str(path)).poker_eval7_batch
-        batch.argtypes = [
-            ctypes.POINTER(ctypes.c_int32),
-            ctypes.c_int64,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        batch.restype = ctypes.c_int
+    path = Path(root) / "build" / _C_LIBRARY
+    if not path.is_file():
+        return None
+    batch = ctypes.CDLL(str(path)).poker_eval7_batch
+    batch.argtypes = [
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    batch.restype = ctypes.c_int
 
-        def evaluate(cards: np.ndarray) -> np.ndarray:
-            flat = np.ascontiguousarray(cards, dtype=np.int32)
-            out = np.empty(len(flat), dtype=np.uint32)
-            rc = batch(
-                flat.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                len(flat),
-                out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
-            )
-            if rc != 0:
-                raise RuntimeError(f"poker_eval7_batch failed with rc={rc}")
-            return out.astype(np.int64)
+    def evaluate(cards: np.ndarray) -> np.ndarray:
+        flat = np.ascontiguousarray(cards, dtype=np.int32)
+        out = np.empty(len(flat), dtype=np.uint32)
+        rc = batch(
+            flat.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            len(flat),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"poker_eval7_batch failed with rc={rc}")
+        return out.astype(np.int64)
 
-        return evaluate
-    return None
+    return evaluate
 
 
 _evaluator: Optional[Callable[[np.ndarray], np.ndarray]] = None
