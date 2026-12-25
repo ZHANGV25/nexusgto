@@ -169,6 +169,14 @@ def test_aa_match_with_aivat_keeps_exact_null(fake_evaluator):
     assert run.summary["mean_bb_per_100_adjusted"] == 0.0
 
 
+def test_c_evaluator_is_found_without_poker_solver_path(monkeypatch):
+    build = match_aivat._API_ROOT.parent / "solver" / "build"
+    if not any((build / name).is_file() for name in match_aivat._C_LIBRARY_NAMES):
+        pytest.skip("hand_eval_batch library not built")
+    monkeypatch.delenv("POKER_SOLVER_PATH", raising=False)
+    assert match_aivat._load_c_eval7() is not None
+
+
 def test_c_and_python_evaluators_order_hands_identically():
     c_eval = match_aivat._load_c_eval7()
     if c_eval is None:

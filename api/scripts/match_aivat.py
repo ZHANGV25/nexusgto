@@ -71,9 +71,7 @@ def _python_eval7_batch(cards: np.ndarray) -> np.ndarray:
 
 
 def _load_c_eval7() -> Optional[Callable[[np.ndarray], np.ndarray]]:
-    root = os.environ.get("POKER_SOLVER_PATH")
-    if not root:
-        return None
+    root = os.environ.get("POKER_SOLVER_PATH") or str(_API_ROOT.parent / "solver")
     for name in _C_LIBRARY_NAMES:
         path = Path(root) / "build" / name
         if not path.is_file():
