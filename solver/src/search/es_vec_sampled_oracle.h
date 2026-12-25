@@ -73,7 +73,9 @@ ES_EXPORT int es_vec_sampled_oracle_set_bias_modes(
     void *ctx, int opp_bias_mode, int hero_bias_fixed);
 
 /* Research A/B: set ES_VS_OPP_HAND_*. A new context starts at TRAVERSAL.
- * Returns 0, or -1 on a NULL context or an invalid mode. */
+ * ROOT_RANGE copies the tree's hands and range weights here, so they must be
+ * final before the call; a later change to them has no effect.
+ * Returns 0, or -1 on a NULL context, an invalid mode or no memory. */
 ES_EXPORT int es_vec_sampled_oracle_set_opp_hand_mode(void *ctx, int opp_hand_mode);
 
 /* The vector entry (register with es_set_vec_leaf_oracle). */

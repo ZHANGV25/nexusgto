@@ -42,7 +42,6 @@ ALLOWED: Tuple[Tuple[float, str], ...] = (
     (169, "number of preflop hand classes"),
     (200, "number of postflop buckets per street"),
     (255, "largest quantized strategy byte (docs/bps-format.md)"),
-    (2598960, "number of five-card hands, 52 choose 5"),
     (2017, "year of a cited paper"),
     (2018, "year of a cited paper"),
     (2019, "year of a cited paper"),

@@ -156,8 +156,9 @@ flowchart LR
   range comes from the blueprint and the actions that opponent took. With own-range tracking,
   the searcher's own range comes from the strategies its earlier searches played. Where the tree
   stops, sampled rollouts value the leaves; heads-up flop searches run through the river.
-- **Hand evaluator** (`solver/src/core/hand_eval.h`, with the table in
-  `solver/src/core/hand_eval_table.c`). A lookup table over all 2,598,960 five-card hands.
+- **Hand evaluator** (`solver/src/core/hand_eval.h`). Finds the best five of seven cards in one
+  pass over the ranks held in each suit. `solver/tests/test_eval7.c` checks it against ranking
+  every five-card hand in the seven.
 - **Game model** (`api/app/engine/agent/`). The rules, the bet menu and the information-set keys,
   matched to the trainer's and checked against it in tests.
 - **Evaluation** (`api/scripts/`). Duplicate matches with AIVAT (`run_match.py`,
@@ -170,7 +171,7 @@ flowchart LR
 |---|---|
 | `solver/src/blueprint/mccfr_blueprint.c` | `traverse`, one MCCFR iteration; `info_table_find_or_create`, the table the threads share |
 | `solver/src/search/es_resolver.c` | `es_run`, `es_traverse` and `es_traverse_vec`, the search's iterations |
-| `solver/src/core/hand_eval.h` | The hand evaluator; its lookup table is built in `hand_eval_table.c` |
+| `solver/src/core/hand_eval.h` | The hand evaluator; `eval7_key` ranks seven cards in one pass |
 | `api/app/engine/cpu_es_solver.py` | How a game state becomes a search and how its strategy is read out |
 | `api/app/engine/agent/strategy_source.py` | `LiveResolveSource`, which decides between search and blueprint |
 | `api/scripts/run_match.py` | `play_deal_group` and `run_match`, the duplicate-match harness |
