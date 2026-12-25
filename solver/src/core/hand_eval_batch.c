@@ -5,7 +5,7 @@
  * matches with self-play AIVAT, which needs every seat's strength on every
  * runout of a board (up to 1,081 runouts x 6 seats per state). The Python
  * _eval7_py fallback is far too slow for that, so this wraps the shared
- * table-backed eval7 from hand_eval.h behind one flat call.
+ * eval7 from hand_eval.h behind one flat call.
  */
 #include <stdint.h>
 
@@ -26,7 +26,6 @@
 HAND_EVAL_BATCH_EXPORT int poker_eval7_batch(const int32_t *cards, int64_t n,
                                              uint32_t *out) {
     if (!cards || !out || n < 0) return -1;
-    poker_eval5_table_init();
     for (int64_t i = 0; i < n; i++) {
         int hand[7];
         for (int j = 0; j < 7; j++) {

@@ -2,9 +2,10 @@
  * hand_eval_table.c - the single process-wide definition of the eval5 lookup
  * table declared in hand_eval.h.
  *
- * At library load (constructor) all C(52,5) = 2,598,960 five-card sets are
- * enumerated in colex order and ranked by eval5_compute - exact by
- * construction, nothing shipped on disk. The table pointer is published with
+ * poker_eval5_table_init enumerates all C(52,5) = 2,598,960 five-card sets in
+ * colex order and ranks them by eval5_compute - exact by construction, nothing
+ * shipped on disk. No solver path evaluates enough single five-card hands to
+ * need it, so nothing builds it at load. The table pointer is published with
  * a release-store only AFTER the fill completes; eval5 acquire-loads it and
  * falls back to eval5_compute while NULL (pre-publish or alloc failure), so
  * every read is exact at every point in time and no reader ever blocks.
@@ -39,9 +40,8 @@ static int32_t *poker_eval5_build(void) {
 
 /* Idempotent and thread-safe: exactly one caller wins the claim CAS and
  * builds; every other caller returns immediately (eval5 keeps the exact
- * compute fallback until the winner's release-store publishes). Normally the
- * loader constructor below runs this once per process before any solver
- * thread exists. The table is process-global and intentionally never freed. */
+ * compute fallback until the winner's release-store publishes). The table is
+ * process-global and intentionally never freed. */
 void poker_eval5_table_init(void) {
     static int claimed = 0;
     int expected = 0;
@@ -54,9 +54,6 @@ void poker_eval5_table_init(void) {
                          __ATOMIC_RELEASE);
     /* On alloc failure the pointer stays NULL: exact fallback, no retry. */
 }
-
-__attribute__((constructor))
-static void poker_eval5_table_ctor(void) { poker_eval5_table_init(); }
 
 #else  /* POKER_EVAL5_TABLE_DISABLE */
 

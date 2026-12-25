@@ -1,8 +1,8 @@
 /**
  * hand_eval.h — Fast 7-card poker hand evaluation
  *
- * Uses a lookup-table approach for 5-card evaluation with
- * exhaustive 7-choose-5 = 21 combinations to find the best hand.
+ * eval7 reads the best hand off per-suit rank masks. eval7_by_fives takes the
+ * best of the 21 five-card subsets and is the reference it is tested against.
  * Hand strengths are represented as 32-bit integers where higher = better.
  *
  * Encoding: category (4 bits) << 20 | kicker info (20 bits)
@@ -38,7 +38,7 @@
  * Evaluate 5 cards. Returns a 32-bit strength value (higher = better).
  *
  * eval5_compute is the reference implementation; eval5 (below) dispatches to
- * the init-time-generated lookup table when POKER_EVAL5_TABLE is on, using
+ * the lookup table once poker_eval5_table_init has built it, using
  * eval5_compute both to fill the table and as the exact fallback.
  */
 static inline uint32_t eval5_compute(int c0, int c1, int c2, int c3, int c4) {
@@ -138,12 +138,13 @@ static inline uint32_t eval5_compute(int c0, int c1, int c2, int c3, int c4) {
 /* ── Table-backed eval5 (default ON; kill switch -DPOKER_EVAL5_TABLE_DISABLE) ──
  *
  * A process-global int32 table of all C(52,5) = 2,598,960 five-card ranks,
- * filled once at library load by calling eval5_compute (exact by
- * construction, nothing shipped on disk). The single definition of the table
- * and its once-guard lives in hand_eval_table.c — every link target whose TUs
- * include this header must link that file. Lookup = colex index from the 5
- * sorted cards + one array probe. Device code (__CUDACC__) cannot reach the
- * host table, so it keeps the compute path. */
+ * filled once by poker_eval5_table_init calling eval5_compute (exact by
+ * construction, nothing shipped on disk); until then eval5 computes. The
+ * single definition of the table and its once-guard lives in
+ * hand_eval_table.c — every link target whose TUs include this header must
+ * link that file. Lookup = colex index from the 5 sorted cards + one array
+ * probe. Device code (__CUDACC__) cannot reach the host table, so it keeps
+ * the compute path. */
 #if !defined(POKER_EVAL5_TABLE_DISABLE) && !defined(__CUDACC__)
 #define POKER_EVAL5_TABLE 1
 #endif
@@ -229,10 +230,10 @@ static inline uint32_t eval5(int c0, int c1, int c2, int c3, int c4) {
 #endif /* POKER_EVAL5_TABLE */
 
 /**
- * Evaluate best 5-card hand from 7 cards.
- * Tries all C(7,5) = 21 combinations.
+ * Best 5-card hand from 7 cards, over all C(7,5) = 21 combinations.
+ * The reference for eval7, and the version device code (__CUDACC__) uses.
  */
-static inline uint32_t eval7(const int cards[7]) {
+static inline uint32_t eval7_by_fives(const int cards[7]) {
     uint32_t best = 0;
     /* All 21 combinations of choosing 5 from 7 */
     static const int combos[21][5] = {
@@ -251,6 +252,90 @@ static inline uint32_t eval7(const int cards[7]) {
     }
     return best;
 }
+
+/* ── Suit-mask eval7 ──────────────────────────────────────────────────────
+ *
+ * A set of cards is one uint64_t with a 16-bit lane per suit: bits 0-12 are
+ * the ranks held in that suit, bits 13-15 count them. Adding the keys of
+ * DISTINCT cards (at most 7) therefore builds the set, and a caller that
+ * evaluates many hands on one board can add the board's keys once. */
+static inline uint64_t poker_card_key(int c) {
+    return (uint64_t)(0x2000u | (1u << CARD_RANK(c))) << (CARD_SUIT(c) * 16);
+}
+
+#ifdef __CUDACC__
+
+static inline uint32_t eval7(const int cards[7]) { return eval7_by_fives(cards); }
+
+#else
+
+static inline uint32_t poker_top_rank(uint32_t mask) {
+    return 31u - (uint32_t)__builtin_clz(mask);
+}
+
+/* The n highest ranks of the mask, 4 bits each, highest first. */
+static inline uint32_t poker_top_ranks(uint32_t mask, int n) {
+    uint32_t out = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t r = poker_top_rank(mask);
+        out = (out << 4) | r;
+        mask ^= 1u << r;
+    }
+    return out;
+}
+
+/* Strength of a 7-card set, in the encoding at the top of this file. */
+static inline uint32_t eval7_key(uint64_t key) {
+    uint32_t s0 = (uint32_t)key & 0x1fff, s1 = (uint32_t)(key >> 16) & 0x1fff;
+    uint32_t s2 = (uint32_t)(key >> 32) & 0x1fff, s3 = (uint32_t)(key >> 48) & 0x1fff;
+    uint32_t ranks = s0 | s1 | s2 | s3;
+
+    /* Top bit of a lane: its count is 5, 6 or 7. */
+    uint64_t flush = key & ((key << 1) | (key << 2)) & 0x8000800080008000ULL;
+    if (__builtin_expect(flush != 0, 0))
+        ranks = (uint32_t)(key >> (__builtin_ctzll(flush) - 15)) & 0x1fff;
+
+    /* Bit 0 is the ace played low, so rank r sits at bit r + 1. */
+    uint32_t run = (ranks << 1) | (ranks >> 12);
+    run &= (run >> 1) & (run >> 2) & (run >> 3) & (run >> 4);
+    if (__builtin_expect(flush != 0, 0))
+        return run ? (HC_STRAIGHT_FLUSH << 20) | ((poker_top_rank(run) + 3) << 16)
+                   : (HC_FLUSH << 20) | poker_top_ranks(ranks, 5);
+    /* 7 cards with 5 distinct ranks cannot hold quads or a full house. */
+    if (run) return (HC_STRAIGHT << 20) | ((poker_top_rank(run) + 3) << 16);
+
+    uint32_t paired = ranks ^ (s0 ^ s1 ^ s2 ^ s3);              /* held 2 or 4 times */
+    uint32_t trips = (ranks ^ paired) & ((s0 & s1) | (s2 & s3)); /* held 3 times */
+    if (!(paired | trips))
+        return (HC_HIGH_CARD << 20) | poker_top_ranks(ranks, 5);
+
+    uint32_t quads = s0 & s1 & s2 & s3;
+    if (__builtin_expect(quads != 0, 0))
+        return (HC_QUADS << 20) | (poker_top_rank(quads) << 16)
+               | (poker_top_rank(ranks ^ quads) << 12);
+    if (trips) {
+        uint32_t t = poker_top_rank(trips);
+        uint32_t full = (trips ^ (1u << t)) | paired;
+        if (full) return (HC_FULL_HOUSE << 20) | (t << 16) | (poker_top_rank(full) << 12);
+        return (HC_TRIPS << 20) | (t << 16) | (poker_top_ranks(ranks ^ trips, 2) << 8);
+    }
+    uint32_t p1 = poker_top_rank(paired);
+    uint32_t lower = paired ^ (1u << p1);
+    if (!lower)
+        return (HC_PAIR << 20) | (p1 << 16) | (poker_top_ranks(ranks ^ paired, 3) << 4);
+    uint32_t p2 = poker_top_rank(lower);
+    return (HC_TWO_PAIR << 20) | (p1 << 16) | (p2 << 12)
+           | (poker_top_rank(ranks ^ (1u << p1) ^ (1u << p2)) << 8);
+}
+
+/** Best 5-card hand from 7 distinct cards. */
+static inline uint32_t eval7(const int cards[7]) {
+    uint64_t key = 0;
+    for (int i = 0; i < 7; i++) key += poker_card_key(cards[i]);
+    return eval7_key(key);
+}
+
+#endif /* __CUDACC__ */
 
 /**
  * Parse card string like "Ah" to card index 0-51.

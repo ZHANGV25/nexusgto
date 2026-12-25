@@ -39,7 +39,8 @@ LIBS = blueprint hand_eval_batch bps_reader rollout es_resolver es_resolver_real
 
 # The C tests. Each builds one binary in build/ and runs it; all need only
 # files in this repository.
-C_TESTS = test_eval5_table test_es_allin_exact test_es_carry_freeze \
+C_TESTS = test_eval5_table test_eval7 \
+          test_es_allin_exact test_es_carry_freeze \
           test_es_resolver_primitives test_es_chance_sample_bitexact \
           test_es_sampled_oracle test_es_vec_sampled_oracle test_unequal_stack_abi \
           test_rollout_bias4 test_rollout_allin_leaf test_es_bias_oracle test_pa_emd \
@@ -117,6 +118,9 @@ $(BUILD_DIR)/street_solve_cpu$(SHLIB_EXT): $(TREE_SRC) $(SEARCH_DIR)/ss_cpu_stub
 
 $(BUILD_DIR)/test_eval5_table: tests/test_eval5_table.c $(EVAL_SRC) $(HDRS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(INCS) tests/test_eval5_table.c $(EVAL_SRC) -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/test_eval7: tests/test_eval7.c $(EVAL_SRC) $(HDRS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(INCS) tests/test_eval7.c $(EVAL_SRC) -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_es_allin_exact: tests/test_es_allin_exact.c $(ES_CORE_SRC) $(EVAL_SRC) $(HDRS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -fopenmp $(INCS) tests/test_es_allin_exact.c $(ES_CORE_SRC) $(EVAL_SRC) -o $@ $(LDFLAGS)
