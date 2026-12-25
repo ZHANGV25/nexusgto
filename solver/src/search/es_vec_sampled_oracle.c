@@ -41,6 +41,14 @@
 #define ESVS_NB ROLLOUT_NUM_BIAS_PROFILES
 #define ESVS_PINNED_CARDS 4   /* turn + river + one spare per hero hole card */
 
+/* One player's root range without the hands that touch the board. */
+typedef struct {
+    int n;
+    uint64_t *cards;      /* [n] card mask */
+    double *weight;       /* [n] > 0 */
+    int *hand;            /* [n] index in tree->hands[p] */
+} ESVSRootRange;
+
 typedef struct {
     const BPSReader *bp;
     const SSTreeData *tree;
@@ -54,6 +62,7 @@ typedef struct {
     int opp_bias_mode;     /* ES_VS_OPP_BIAS_*; 0 (REGRET) after calloc */
     int hero_bias_fixed;   /* 1: traverser plays bias 0, no regret update */
     int opp_hand_mode;     /* ES_VS_OPP_HAND_*; 0 (TRAVERSAL) after calloc */
+    ESVSRootRange root_range[SS_MAX_PLAYERS]; /* filled for ROOT_RANGE */
 
     int n_leaves;
     int max_h;
@@ -261,6 +270,16 @@ static int esvs_batch(ESVecSampledCtx *c, ESVSVisit *v, uint64_t stream,
     return 0;
 }
 
+/* w if keep, else 0.0. No branch: the hands to leave out are scattered through
+ * the range, so a branch here is often mispredicted. */
+static inline double esvs_weight_if(double w, int keep) {
+    uint64_t bits;
+    memcpy(&bits, &w, sizeof(bits));
+    bits &= 0 - (uint64_t)(keep != 0);
+    memcpy(&w, &bits, sizeof(w));
+    return w;
+}
+
 /* Research A/B (ES_VS_OPP_HAND_ROOT_RANGE): give every live opponent a hand
  * drawn from its root range weights, excluding the board, the traverser's
  * hand and earlier draws, from a per-hand stream (as the real oracle's
@@ -270,34 +289,30 @@ static int esvs_draw_root_opponents(ESVecSampledCtx *c, ESVSVisit *v, int hand) 
     const SSTreeData *t = c->tree;
     int trav = v->traverser;
     uint64_t used = (1ULL << v->c0[trav]) | (1ULL << v->c1[trav]);
-    for (int b = 0; b < t->num_board; b++) used |= 1ULL << t->board[b];
     uint64_t stream = esvs_hand_stream(v->visit_seed, hand, 0x9ABCULL);
+    double cumulative[SS_MAX_HANDS];
     for (int p = 0; p < c->np; p++) {
         if (p == trav || !v->active[p]) continue;
+        const ESVSRootRange *range = &c->root_range[p];
         double total = 0.0;
-        for (int h = 0; h < t->num_hands[p]; h++) {
-            int a = t->hands[p][h][0], b = t->hands[p][h][1];
-            if (t->weights[p][h] > 0.0f && !((used >> a) & 1ULL)
-                && !((used >> b) & 1ULL))
-                total += (double)t->weights[p][h];
+        for (int i = 0; i < range->n; i++) {
+            total += esvs_weight_if(range->weight[i], !(range->cards[i] & used));
+            cumulative[i] = total;
         }
         if (!(total > 0.0)) return -1;
         double target = esvs_rng_double(&stream) * total;
-        double acc = 0.0;
-        int pick = -1;
-        for (int h = 0; h < t->num_hands[p]; h++) {
-            int a = t->hands[p][h][0], b = t->hands[p][h][1];
-            if (!(t->weights[p][h] > 0.0f) || ((used >> a) & 1ULL)
-                || ((used >> b) & 1ULL))
-                continue;
-            pick = h;
-            acc += (double)t->weights[p][h];
-            if (target < acc) break;
+        int i = 0, end = range->n;   /* first hand with target < cumulative */
+        while (i < end) {
+            int mid = (i + end) / 2;
+            if (target < cumulative[mid]) end = mid; else i = mid + 1;
         }
-        v->c0[p] = t->hands[p][pick][0];
-        v->c1[p] = t->hands[p][pick][1];
+        /* target == total only by rounding: take the last compatible hand. */
+        if (i == range->n) do i--; while (range->cards[i] & used);
+        const int *cards = t->hands[p][range->hand[i]];
+        v->c0[p] = cards[0];
+        v->c1[p] = cards[1];
         v->has_sample[p] = 1;
-        used |= (1ULL << v->c0[p]) | (1ULL << v->c1[p]);
+        used |= range->cards[i];
     }
     return 0;
 }
@@ -540,10 +555,45 @@ ES_EXPORT int es_vec_sampled_oracle_set_bias_modes(
     return 0;
 }
 
+static void esvs_free_root_ranges(ESVecSampledCtx *c) {
+    for (int p = 0; p < SS_MAX_PLAYERS; p++) {
+        free(c->root_range[p].cards);
+        free(c->root_range[p].weight);
+        free(c->root_range[p].hand);
+    }
+    memset(c->root_range, 0, sizeof(c->root_range));
+}
+
+static int esvs_build_root_ranges(ESVecSampledCtx *c) {
+    const SSTreeData *t = c->tree;
+    uint64_t board = 0;
+    for (int b = 0; b < t->num_board; b++) board |= 1ULL << t->board[b];
+    esvs_free_root_ranges(c);
+    for (int p = 0; p < c->np; p++) {
+        ESVSRootRange *range = &c->root_range[p];
+        size_t cap = (size_t)t->num_hands[p] + 1;
+        range->cards = (uint64_t *)malloc(cap * sizeof(uint64_t));
+        range->weight = (double *)malloc(cap * sizeof(double));
+        range->hand = (int *)malloc(cap * sizeof(int));
+        if (!range->cards || !range->weight || !range->hand) return -1;
+        for (int h = 0; h < t->num_hands[p]; h++) {
+            uint64_t cards = (1ULL << t->hands[p][h][0]) | (1ULL << t->hands[p][h][1]);
+            if (!(t->weights[p][h] > 0.0f) || (cards & board)) continue;
+            range->cards[range->n] = cards;
+            range->weight[range->n] = (double)t->weights[p][h];
+            range->hand[range->n++] = h;
+        }
+    }
+    return 0;
+}
+
 ES_EXPORT int es_vec_sampled_oracle_set_opp_hand_mode(void *ctx, int opp_hand_mode) {
     ESVecSampledCtx *c = (ESVecSampledCtx *)ctx;
     if (!c || (opp_hand_mode != ES_VS_OPP_HAND_TRAVERSAL
                && opp_hand_mode != ES_VS_OPP_HAND_ROOT_RANGE))
+        return -1;
+    if (opp_hand_mode == ES_VS_OPP_HAND_ROOT_RANGE
+        && esvs_build_root_ranges(c) != 0)
         return -1;
     c->opp_hand_mode = opp_hand_mode;
     return 0;
@@ -582,5 +632,6 @@ ES_EXPORT void es_free_vec_sampled_oracle(void *ctx) {
     free(c->player_seats);
     free(c->acting_order);
     free(c->bias_regret);
+    esvs_free_root_ranges(c);
     free(c);
 }
