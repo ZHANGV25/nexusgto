@@ -338,52 +338,56 @@ int64_t bps_joint_rank_river(const int board[5], const int hand[2]) {
  * the smaller sorted board card.  If all board membership bits tie, the same
  * argument applies to hand bits.  Therefore descending board-bit vectors,
  * then descending hand-bit vectors, is exactly the 24-permutation minimum. */
-static int bjc_canonical_suit_before(const BJCColumn *a, const BJCColumn *b) {
-    int rank;
-    for (rank = 0; rank < BJC_RANKS; ++rank) {
-        int a_has = a->digit[rank] == 1;
-        int b_has = b->digit[rank] == 1;
-        if (a_has != b_has) return a_has > b_has;
-    }
-    for (rank = 0; rank < BJC_RANKS; ++rank) {
-        int a_has = a->digit[rank] == 2;
-        int b_has = b->digit[rank] == 2;
-        if (a_has != b_has) return a_has > b_has;
-    }
-    return 0;
+/* One suit's cards: board ranks in bits 25..13 and hand ranks in bits 12..0,
+ * deuce highest. The canonical suit order puts the suit that holds the lowest
+ * differing board rank first, then hand rank: that is the larger key. */
+typedef struct {
+    uint32_t suit[BJC_SUITS];
+} BJCKeys;
+
+static BJCKeys bjc_add_row(BJCKeys keys, int row, int code) {
+    static const uint32_t bit[3] = {0, UINT32_C(1) << 25, UINT32_C(1) << 12};
+    int col;
+    for (col = 0; col < BJC_SUITS; ++col)
+        keys.suit[col] |= bit[g_row_digit[code][col]] >> row;
+    return keys;
 }
 
-static int bjc_columns_to_canonical(const BJCColumn columns[4],
-                                    int board[5], int hand[2]) {
-    int order[BJC_SUITS] = {0, 1, 2, 3};
+static int bjc_keys_to_canonical(BJCKeys keys, int board[5], int hand[2]) {
+    uint64_t board_cards = 0, hand_cards = 0;
     int board_count = 0, hand_count = 0;
-    int i, rank, suit;
+    int i, suit;
 
     for (i = 1; i < BJC_SUITS; ++i) {
-        int value = order[i];
+        uint32_t value = keys.suit[i];
         int j = i;
-        while (j > 0 &&
-               bjc_canonical_suit_before(&columns[value],
-                                         &columns[order[j - 1]])) {
-            order[j] = order[j - 1];
+        while (j > 0 && value > keys.suit[j - 1]) {
+            keys.suit[j] = keys.suit[j - 1];
             --j;
         }
-        order[j] = value;
+        keys.suit[j] = value;
     }
 
-    /* rank-major, then increasing assigned suit, is already ascending card-id
-     * order, so no post-construction sort is needed. */
-    for (rank = 0; rank < BJC_RANKS; ++rank) {
-        for (suit = 0; suit < BJC_SUITS; ++suit) {
-            uint8_t digit = columns[order[suit]].digit[rank];
-            if (digit == 1) {
-                if (board_count >= BJC_BOARD_CARDS) return -1;
-                board[board_count++] = rank * 4 + suit;
-            } else if (digit == 2) {
-                if (hand_count >= BJC_HAND_CARDS) return -1;
-                hand[hand_count++] = rank * 4 + suit;
-            }
+    for (suit = 0; suit < BJC_SUITS; ++suit) {
+        uint32_t left = keys.suit[suit];
+        while (left) {
+            int bit = 31 - __builtin_clz(left);
+            left ^= UINT32_C(1) << bit;
+            if (bit >= BJC_RANKS)
+                board_cards |= UINT64_C(1) << ((25 - bit) * 4 + suit);
+            else
+                hand_cards |= UINT64_C(1) << ((12 - bit) * 4 + suit);
         }
+    }
+
+    /* Lowest bit first is ascending card id. */
+    for (; board_cards; board_cards &= board_cards - 1) {
+        if (board_count >= BJC_BOARD_CARDS) return -1;
+        board[board_count++] = __builtin_ctzll(board_cards);
+    }
+    for (; hand_cards; hand_cards &= hand_cards - 1) {
+        if (hand_count >= BJC_HAND_CARDS) return -1;
+        hand[hand_count++] = __builtin_ctzll(hand_cards);
     }
     return board_count == BJC_BOARD_CARDS && hand_count == BJC_HAND_CARDS
                ? 0
@@ -391,7 +395,7 @@ static int bjc_columns_to_canonical(const BJCColumn columns[4],
 }
 
 int bps_joint_unrank_river(int64_t rank, int board[5], int hand[2]) {
-    BJCColumn columns[BJC_SUITS];
+    BJCKeys keys = {{0}};
     uint64_t offset;
     int board_left = BJC_BOARD_CARDS;
     int hand_left = BJC_HAND_CARDS;
@@ -403,7 +407,6 @@ int bps_joint_unrank_river(int64_t rank, int board[5], int hand[2]) {
         bjc_ensure_tables() != 0)
         return -1;
 
-    memset(columns, 0, sizeof(columns));
     offset = (uint64_t)rank;
     for (row = 0; row < BJC_RANKS; ++row) {
         int code;
@@ -413,7 +416,6 @@ int bps_joint_unrank_river(int64_t rank, int board[5], int hand[2]) {
             int bc = g_row_board_count[code];
             int hc = g_row_hand_count[code];
             uint64_t count;
-            int col;
             if (next == BJC_BAD_TIE || bc > board_left || hc > hand_left)
                 continue;
             count = g_dp[row + 1][board_left - bc][hand_left - hc][next];
@@ -422,8 +424,7 @@ int bps_joint_unrank_river(int64_t rank, int board[5], int hand[2]) {
                 offset -= count;
                 continue;
             }
-            for (col = 0; col < BJC_SUITS; ++col)
-                columns[col].digit[row] = g_row_digit[code][col];
+            keys = bjc_add_row(keys, row, code);
             board_left -= bc;
             hand_left -= hc;
             tie = next;
@@ -435,7 +436,7 @@ int bps_joint_unrank_river(int64_t rank, int board[5], int hand[2]) {
 
     if (offset != 0 || board_left != 0 || hand_left != 0)
         return -1;
-    return bjc_columns_to_canonical(columns, board, hand);
+    return bjc_keys_to_canonical(keys, board, hand);
 }
 
 typedef struct {
@@ -445,12 +446,11 @@ typedef struct {
     int failed;
     BPSJointRiverVisitor visitor;
     void *visitor_ctx;
-    BJCColumn columns[BJC_SUITS];
 } BJCEnumerateContext;
 
 static void bjc_enumerate_node(BJCEnumerateContext *ctx,
                                int row, int board_left, int hand_left,
-                               int tie, uint64_t base) {
+                               int tie, BJCKeys keys, uint64_t base) {
     uint64_t node_count;
     uint64_t cursor;
     int code;
@@ -461,11 +461,10 @@ static void bjc_enumerate_node(BJCEnumerateContext *ctx,
         base + node_count <= ctx->begin)
         return;
 
-    if (row == BJC_RANKS) {
+    if (board_left == 0 && hand_left == 0) {   /* the other rows are empty */
         int board[BJC_BOARD_CARDS];
         int hand[BJC_HAND_CARDS];
-        if (board_left != 0 || hand_left != 0 ||
-            bjc_columns_to_canonical(ctx->columns, board, hand) != 0 ||
+        if (bjc_keys_to_canonical(keys, board, hand) != 0 ||
             ctx->visitor((int64_t)base, board, hand,
                          ctx->visitor_ctx) != 0) {
             ctx->failed = 1;
@@ -481,17 +480,15 @@ static void bjc_enumerate_node(BJCEnumerateContext *ctx,
         int bc = g_row_board_count[code];
         int hc = g_row_hand_count[code];
         uint64_t child_count;
-        int col;
         if (next == BJC_BAD_TIE || bc > board_left || hc > hand_left)
             continue;
         child_count =
             g_dp[row + 1][board_left - bc][hand_left - hc][next];
         if (child_count == 0) continue;
         if (cursor < ctx->end && cursor + child_count > ctx->begin) {
-            for (col = 0; col < BJC_SUITS; ++col)
-                ctx->columns[col].digit[row] = g_row_digit[code][col];
             bjc_enumerate_node(ctx, row + 1, board_left - bc,
-                               hand_left - hc, next, cursor);
+                               hand_left - hc, next,
+                               bjc_add_row(keys, row, code), cursor);
         }
         cursor += child_count;
     }
@@ -500,6 +497,7 @@ static void bjc_enumerate_node(BJCEnumerateContext *ctx,
 int64_t bps_joint_enumerate_river(int64_t begin, int64_t end,
                                   BPSJointRiverVisitor visitor, void *ctx) {
     BJCEnumerateContext enumerate_ctx;
+    BJCKeys no_cards = {{0}};
 
     if (!visitor || begin < 0 || end < begin ||
         (uint64_t)end > BPS_JOINT_RIVER_NUM_CLASSES ||
@@ -512,7 +510,7 @@ int64_t bps_joint_enumerate_river(int64_t begin, int64_t end,
     enumerate_ctx.visitor = visitor;
     enumerate_ctx.visitor_ctx = ctx;
     bjc_enumerate_node(&enumerate_ctx, 0, BJC_BOARD_CARDS,
-                       BJC_HAND_CARDS, BJC_ALL_TIED, UINT64_C(0));
+                       BJC_HAND_CARDS, BJC_ALL_TIED, no_cards, UINT64_C(0));
 
     if (enumerate_ctx.failed || enumerate_ctx.visited != end - begin)
         return -1;
